@@ -883,10 +883,15 @@
     show(0);
   }
 
+  var projectInteractives = pageInteractives.project;
+  pageInteractives.project = function (c) {
+    projectInteractives(c);
+    initPlanCarousel(c);
+  };
+
   pageAnimations.listing = pageAnimations.project;
   pageInteractives.listing = function (c) {
     pageInteractives.project(c);
-    initPlanCarousel(c);
   };
 
   barba.init({
