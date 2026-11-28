@@ -1,19 +1,27 @@
 (function () {
   'use strict';
 
+  /* Architecture (see .cursor/rules/hero-transitions.mdc):
+     - CSS hides the page (html.anim) until the entrance is built — Hide → Build → Reveal.
+     - Transitions are sequential: old page fades out, is taken out of the
+       layout, page styles are swapped while nothing is visible, then the
+       new page enters. Two pages are never on screen together. */
+
+  var root = document.documentElement;
+
+  /* If an animation library failed to load, show the page as plain HTML. */
+  if (!window.gsap || !window.ScrollTrigger || !window.barba) {
+    root.classList.remove('anim');
+    return;
+  }
+  window.__bhReady = true;
+
   gsap.registerPlugin(ScrollTrigger);
   history.scrollRestoration = 'manual';
 
   var prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   /* Evaluated per-call so resizing between transitions respects the current viewport */
   function isDesktop() { return window.matchMedia('(min-width: 641px)').matches; }
-
-  /* Inject barba wrapper CSS for sync transition positioning */
-  var style = document.createElement('style');
-  style.setAttribute('data-barba-style', 'global');
-  style.textContent = '[data-barba="wrapper"]{position:relative;overflow:hidden}';
-  document.head.appendChild(style);
-
   /* ╔══════════════════════════════════════════════════════════════╗
      ║  NAV HELPERS                                                ║
      ╚══════════════════════════════════════════════════════════════╝ */
@@ -167,36 +175,111 @@
     ScrollTrigger.getAll().forEach(function (st) { st.kill(); });
   }
 
-  /* Shared promise so leave + enter can coordinate on the same image */
-  var _nextHeroImageReady = null;
-
   /**
-   * Returns a Promise that resolves once the hero background image inside
-   * `container` has finished loading (or immediately if already cached).
-   * A timeout guarantees the transition is never blocked indefinitely.
+   * Resolves once the hero image inside `container` is downloaded AND
+   * decoded, so the reveal never shows a half-painted photo. A timeout
+   * guarantees the transition is never blocked indefinitely.
    */
   function waitForHeroImage(container, timeoutMs) {
     var img = container.querySelector('.hero-bg img');
-    if (!img || img.complete) return Promise.resolve();
-    return new Promise(function (resolve) {
-      var resolved = false;
-      function done() {
-        if (resolved) return;
-        resolved = true;
-        resolve();
-      }
-      img.addEventListener('load', done, { once: true });
-      img.addEventListener('error', done, { once: true });
-      setTimeout(done, timeoutMs || 3000);
-    });
+    if (!img) return Promise.resolve();
+    var ready;
+    if (typeof img.decode === 'function') {
+      ready = img.decode().catch(function () {});
+    } else if (img.complete) {
+      ready = Promise.resolve();
+    } else {
+      ready = new Promise(function (resolve) {
+        img.addEventListener('load', resolve, { once: true });
+        img.addEventListener('error', resolve, { once: true });
+      });
+    }
+    return Promise.race([ready, new Promise(function (resolve) { setTimeout(resolve, timeoutMs || 3000); })]);
   }
 
   /* ╔══════════════════════════════════════════════════════════════╗
-     ║  HERO ENTRANCE — SUB-PAGES                                 ║
+     ║  PAGE STYLES (swapped while no page is visible)             ║
      ╚══════════════════════════════════════════════════════════════╝ */
 
+  var _pageStyle = document.querySelector('head > style');
+  if (_pageStyle) _pageStyle.setAttribute('data-page-style', '');
+
+  /**
+   * Replaces the page-specific <style> and stylesheet links with the
+   * incoming page's. New links are inserted BEFORE the page <style> so the
+   * cascade order matches a direct load (inline overrides keep winning).
+   * Resolves when any newly added stylesheet has loaded.
+   */
+  function swapPageStyles(html) {
+    if (!html) return Promise.resolve();
+    var newDoc = new DOMParser().parseFromString(html, 'text/html');
+    var waits = [];
+
+    var needed = {};
+    newDoc.querySelectorAll('link[rel="stylesheet"]').forEach(function (l) {
+      var h = l.getAttribute('href');
+      if (h) needed[h] = true;
+    });
+    var present = {};
+    document.querySelectorAll('head link[rel="stylesheet"]').forEach(function (l) {
+      var h = l.getAttribute('href');
+      if (needed[h]) present[h] = true; else l.remove();
+    });
+
+    var incoming = newDoc.querySelector('head style');
+    var fresh = document.createElement('style');
+    fresh.setAttribute('data-page-style', '');
+    fresh.textContent = incoming ? incoming.textContent : '';
+    if (_pageStyle && _pageStyle.parentNode) _pageStyle.parentNode.replaceChild(fresh, _pageStyle);
+    else document.head.appendChild(fresh);
+    _pageStyle = fresh;
+
+    Object.keys(needed).forEach(function (href) {
+      if (present[href]) return;
+      var el = document.createElement('link');
+      el.rel = 'stylesheet';
+      el.href = href;
+      waits.push(new Promise(function (resolve) {
+        el.addEventListener('load', resolve, { once: true });
+        el.addEventListener('error', resolve, { once: true });
+        setTimeout(resolve, 3000);
+      }));
+      document.head.insertBefore(el, _pageStyle);
+    });
+
+    return Promise.all(waits);
+  }
+
+  /* ╔══════════════════════════════════════════════════════════════╗
+     ║  HERO ENTRANCES — Hide → Build → Reveal                     ║
+     ╚══════════════════════════════════════════════════════════════╝ */
+
+  var _heroTl = null;
+
+  function killHero() {
+    if (_heroTl) { _heroTl.kill(); _heroTl = null; }
+  }
+
+  function showInstant(container) {
+    var overlay = container.querySelector('.hero-overlay');
+    if (overlay) gsap.set(overlay, { opacity: 1 });
+    gsap.set(container, { autoAlpha: 1 });
+    gsap.set('.nav', { autoAlpha: 1, y: 0 });
+  }
+
+  function refreshSoon(then) {
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        ScrollTrigger.refresh();
+        if (then) then();
+      });
+    });
+  }
+
+  /* ── Sub-pages ── */
   function initSubpageHero(container, isTransition) {
-    if (prefersReduced) return null;
+    var hero = container.querySelector('.hero');
+    if (prefersReduced || !hero) { showInstant(container); return null; }
 
     var overlay    = container.querySelector('.hero-overlay');
     var eyebrow    = container.querySelector('.hero-eyebrow');
@@ -205,48 +288,36 @@
     var ctas       = container.querySelector('.hero-ctas');
     var scrollHint = container.querySelector('.hero-scroll-hint');
     var stats      = container.querySelector('.hero-stats');
-    var hero       = container.querySelector('.hero');
     var heroImg    = container.querySelector('.hero-bg img');
 
-    if (!hero) return null;
-
-    if (overlay)    gsap.set(overlay,    { opacity: 0 });
+    /* 1 — HIDE. The overlay stays on so the photo fades in at its final
+       brightness instead of appearing bright and then darkening. */
+    if (overlay)    gsap.set(overlay,    { opacity: 1 });
     if (eyebrow)    gsap.set(eyebrow,    { autoAlpha: 0, y: 10 });
     if (breadcrumb) gsap.set(breadcrumb, { autoAlpha: 0, y: 10 });
+    if (titleLines.length) gsap.set(titleLines, { autoAlpha: 0, yPercent: 115 });
     if (ctas)       gsap.set(ctas,       { autoAlpha: 0, y: 25 });
     if (scrollHint) gsap.set(scrollHint, { autoAlpha: 0 });
     if (stats)      gsap.set(stats,      { autoAlpha: 0, x: 30 });
+    if (!isTransition) gsap.set('.nav',  { autoAlpha: 0, y: -20 });
 
-    var heroContent = container.querySelector('.hero-content');
-    if (heroContent) gsap.set(heroContent, { autoAlpha: 1 });
-
-    if (!isTransition) {
-      gsap.set('.nav', { autoAlpha: 0, y: -20 });
-      document.body.style.overflow = 'hidden';
-      window.addEventListener('error', function () {
-        document.body.style.overflow = '';
-      }, { once: true, capture: true });
-    }
-
+    /* 2 — BUILD */
     var tl = gsap.timeline({
       defaults: { ease: 'expo.out' },
-      delay: isTransition ? 0.1 : 0.3,
-      onComplete: function () {
-        if (!isTransition) document.body.style.overflow = '';
-        requestAnimationFrame(function () {
-          requestAnimationFrame(function () { ScrollTrigger.refresh(); });
-        });
-      }
+      delay: 0.05,
+      onComplete: function () { refreshSoon(); }
     });
 
-    if (overlay)    tl.to(overlay, { opacity: 1, duration: 1, ease: 'power2.out' });
-    if (breadcrumb) tl.to(breadcrumb, { autoAlpha: 1, y: 0, duration: 0.5 }, '-=0.7');
-    if (eyebrow)    tl.to(eyebrow, { autoAlpha: 1, y: 0, duration: 0.6 }, '-=0.6');
-    if (titleLines.length) tl.fromTo(titleLines, { yPercent: 115 }, { yPercent: 0, duration: 1.1, ease: 'power4.out', stagger: 0.15 }, '-=0.4');
-    if (!isTransition) tl.to('.nav', { autoAlpha: 1, y: 0, duration: 0.6 }, '-=0.5');
-    if (ctas)       tl.to(ctas, { autoAlpha: 1, y: 0, duration: 0.8 }, '-=0.3');
-    if (stats)      tl.to(stats, { autoAlpha: 1, x: 0, duration: 0.7 }, '-=0.4');
-    if (scrollHint) tl.to(scrollHint, { autoAlpha: 1, duration: 0.5 }, '-=0.2');
+    /* 3 — REVEAL: first tween of the timeline; everything inside is
+       already in its hidden state. */
+    tl.fromTo(container, { autoAlpha: 0 }, { autoAlpha: 1, duration: 0.6, ease: 'power2.out' }, 0);
+    if (breadcrumb) tl.to(breadcrumb, { autoAlpha: 1, y: 0, duration: 0.5 }, 0.25);
+    if (eyebrow)    tl.to(eyebrow,    { autoAlpha: 1, y: 0, duration: 0.6 }, 0.3);
+    if (titleLines.length) tl.to(titleLines, { autoAlpha: 1, yPercent: 0, duration: 1.1, ease: 'power4.out', stagger: 0.15 }, 0.35);
+    if (!isTransition) tl.to('.nav', { autoAlpha: 1, y: 0, duration: 0.6 }, 0.8);
+    if (ctas)       tl.to(ctas,       { autoAlpha: 1, y: 0, duration: 0.8 }, 0.9);
+    if (stats)      tl.to(stats,      { autoAlpha: 1, x: 0, duration: 0.7 }, 1.1);
+    if (scrollHint) tl.to(scrollHint, { autoAlpha: 1, duration: 0.5 }, 1.5);
 
     if (heroImg && isDesktop()) {
       gsap.fromTo(heroImg, { yPercent: -10 }, {
@@ -258,12 +329,10 @@
     return tl;
   }
 
-  /* ╔══════════════════════════════════════════════════════════════╗
-     ║  HERO ENTRANCE — HOME (zoom-in reveal)                     ║
-     ╚══════════════════════════════════════════════════════════════╝ */
-
+  /* ── Home ── */
   function initHomeHero(container, isTransition) {
-    if (prefersReduced) return null;
+    var hero = container.querySelector('.hero');
+    if (prefersReduced || !hero) { showInstant(container); return null; }
 
     var heroBg      = container.querySelector('.hero-bg');
     var overlay     = container.querySelector('.hero-overlay');
@@ -273,123 +342,108 @@
     var btnOutline  = container.querySelector('.hero-btn-outline');
     var details     = container.querySelectorAll('.hero-detail');
     var stats       = container.querySelectorAll('.hero-stat');
-    var hero        = container.querySelector('.hero');
 
-    if (!hero) return null;
-
-    /* Sub-page → Home: expanding hero animation.
-       The hero image starts clipped to match the sub-page hero shape
-       (rounded rectangle inset 12px) and expands to full-bleed. */
-    if (isTransition) {
-      if (heroBg)     gsap.set(heroBg,     { clipPath: 'inset(12px round 28px)' });
-      if (overlay)    gsap.set(overlay,    { opacity: 0 });
-      if (desc)       gsap.set(desc,       { y: 25, autoAlpha: 0 });
-      if (btn)        gsap.set(btn,        { y: 20, autoAlpha: 0 });
-      if (btnOutline) gsap.set(btnOutline, { y: 20, autoAlpha: 0 });
-      if (details.length) gsap.set(details, { y: 12, autoAlpha: 0 });
-      if (stats.length)   gsap.set(stats,   { y: 20, autoAlpha: 0 });
-
-      var heroContent = container.querySelector('.hero-content');
-      var ctasWrap = container.querySelector('.hero-ctas');
-      var statsWrap = container.querySelector('.hero-stats');
-      if (heroContent) gsap.set(heroContent, { autoAlpha: 1 });
-      if (ctasWrap) gsap.set(ctasWrap, { autoAlpha: 1 });
-      if (statsWrap) gsap.set(statsWrap, { autoAlpha: 1 });
-
-      var tlT = gsap.timeline({
-        defaults: { ease: 'expo.out' },
-        delay: 0.1,
-        onComplete: function () {
-          requestAnimationFrame(function () {
-            requestAnimationFrame(function () {
-              ScrollTrigger.refresh();
-              if (heroBg && isDesktop()) {
-                gsap.to(heroBg, {
-                  yPercent: 18, ease: 'none',
-                  scrollTrigger: { trigger: hero, start: 'top top', end: 'bottom top', scrub: true }
-                });
-              }
-            });
-          });
-        }
-      });
-
-      if (heroBg) {
-        tlT.to(heroBg, {
-          clipPath: 'inset(0px round 0px)',
-          duration: 1.0,
-          ease: 'power3.inOut',
-          onComplete: function () { gsap.set(heroBg, { clearProps: 'clipPath' }); }
+    function addParallax() {
+      if (heroBg && isDesktop()) {
+        gsap.to(heroBg, {
+          yPercent: 18, ease: 'none',
+          scrollTrigger: { trigger: hero, start: 'top top', end: 'bottom top', scrub: true }
         });
       }
-      if (overlay)    tlT.to(overlay, { opacity: 1, duration: 0.8, ease: 'power2.out' }, '-=0.6');
-      if (titleLines.length) tlT.fromTo(titleLines, { yPercent: 110 }, { yPercent: 0, duration: 1.0, ease: 'power4.out', stagger: 0.15 }, '-=0.4');
-      if (desc)       tlT.to(desc,       { y: 0, autoAlpha: 1, duration: 0.8 }, '-=0.4');
-      if (btn)        tlT.to(btn,        { y: 0, autoAlpha: 1, duration: 0.7 }, '-=0.5');
-      if (btnOutline) tlT.to(btnOutline, { y: 0, autoAlpha: 1, duration: 0.7 }, '-=0.55');
-      if (details.length) tlT.to(details, { y: 0, autoAlpha: 1, stagger: 0.08, duration: 0.6 }, '-=0.5');
-      if (stats.length)   tlT.to(stats,   { y: 0, autoAlpha: 1, stagger: 0.12, duration: 0.6 }, '-=0.5');
-
-      return tlT;
     }
 
-    /* First page load — full dramatic zoom-in reveal */
-    document.body.style.overflow = 'hidden';
-    window.addEventListener('error', function () {
-      document.body.style.overflow = '';
-    }, { once: true, capture: true });
-    gsap.set('.nav', { autoAlpha: 0 });
-
-    if (heroBg)     gsap.set(heroBg,     { scale: 0.48, borderRadius: '16px', opacity: 0 });
-    if (overlay)    gsap.set(overlay,     { opacity: 0 });
-    if (desc)       gsap.set(desc,        { y: 25, autoAlpha: 0 });
-    if (btn)        gsap.set(btn,         { y: 20, autoAlpha: 0 });
-    if (btnOutline) gsap.set(btnOutline,  { y: 20, autoAlpha: 0 });
+    /* 1 — HIDE (shared) */
+    if (overlay)    gsap.set(overlay,    { opacity: 0 });
+    if (titleLines.length) gsap.set(titleLines, { autoAlpha: 0, yPercent: 110 });
+    if (desc)       gsap.set(desc,       { y: 25, autoAlpha: 0 });
+    if (btn)        gsap.set(btn,        { y: 20, autoAlpha: 0 });
+    if (btnOutline) gsap.set(btnOutline, { y: 20, autoAlpha: 0 });
     if (details.length) gsap.set(details, { y: 12, autoAlpha: 0 });
     if (stats.length)   gsap.set(stats,   { y: 20, autoAlpha: 0 });
 
-    var zoomDur = isDesktop() ? 2.4 : 1.6;
+    var tl;
 
-    var tl = gsap.timeline({
-      defaults: { ease: 'expo.out' },
-      delay: 0.25,
-      onComplete: function () {
-        document.body.style.overflow = '';
-        requestAnimationFrame(function () {
-          requestAnimationFrame(function () {
-            ScrollTrigger.refresh();
-            if (heroBg && isDesktop()) {
-              gsap.to(heroBg, {
-                yPercent: 18, ease: 'none',
-                scrollTrigger: { trigger: hero, start: 'top top', end: 'bottom top', scrub: true }
-              });
-            }
-          });
-        });
+    if (isTransition) {
+      /* Sub-page → Home: the photo starts clipped to the sub-page hero
+         shape (rounded, inset 12px) and expands to full-bleed. */
+      if (heroBg) gsap.set(heroBg, { clipPath: 'inset(12px round 28px)' });
+
+      tl = gsap.timeline({
+        defaults: { ease: 'expo.out' },
+        delay: 0.05,
+        onComplete: function () { refreshSoon(addParallax); }
+      });
+
+      tl.fromTo(container, { autoAlpha: 0 }, { autoAlpha: 1, duration: 0.5, ease: 'power2.out' }, 0);
+      if (heroBg) {
+        tl.to(heroBg, {
+          clipPath: 'inset(0px round 0px)', duration: 1.0, ease: 'power3.inOut',
+          onComplete: function () { gsap.set(heroBg, { clearProps: 'clipPath' }); }
+        }, 0.1);
       }
-    });
+      if (overlay) tl.to(overlay, { opacity: 1, duration: 0.8, ease: 'power2.out' }, 0.5);
+      if (titleLines.length) tl.to(titleLines, { autoAlpha: 1, yPercent: 0, duration: 1.0, ease: 'power4.out', stagger: 0.15 }, 0.7);
+    } else {
+      /* First page load — full zoom-in reveal */
+      document.body.style.overflow = 'hidden';
+      gsap.set('.nav', { autoAlpha: 0 });
+      if (heroBg) gsap.set(heroBg, { scale: 0.48, borderRadius: '16px', opacity: 0 });
 
-    if (titleLines.length) {
-      tl.from(titleLines, { yPercent: 110, duration: 1.0, ease: 'power4.out', stagger: 0.15 });
+      var zoomDur = isDesktop() ? 2.4 : 1.6;
+
+      tl = gsap.timeline({
+        defaults: { ease: 'expo.out' },
+        delay: 0.1,
+        onComplete: function () {
+          document.body.style.overflow = '';
+          refreshSoon(addParallax);
+        }
+      });
+
+      if (titleLines.length) tl.to(titleLines, { autoAlpha: 1, yPercent: 0, duration: 1.0, ease: 'power4.out', stagger: 0.15 });
+      if (heroBg) {
+        tl.to(heroBg, { opacity: 1, duration: 0.6, ease: 'power2.out' }, '-=0.15');
+        tl.to(heroBg, {
+          scale: 1, borderRadius: '0px', duration: zoomDur, ease: 'power3.inOut',
+          onComplete: function () { gsap.set(heroBg, { clearProps: 'scale,borderRadius,opacity' }); }
+        }, '-=0.4');
+      }
+      if (overlay) tl.to(overlay, { opacity: 1, duration: 1.2 }, '-=1.2');
+      tl.to('.nav', { autoAlpha: 1, duration: 0.6 }, '-=0.8');
     }
-    if (heroBg) {
-      tl.to(heroBg, { opacity: 1, duration: 0.6, ease: 'power2.out' }, '-=0.15');
-      tl.to(heroBg, {
-        scale: 1, borderRadius: '0px', duration: zoomDur, ease: 'power3.inOut',
-        onComplete: function () { gsap.set(heroBg, { clearProps: 'scale,borderRadius,opacity' }); }
-      }, '-=0.4');
-    }
-    if (overlay)    tl.to(overlay,    { opacity: 1, duration: 1.2 }, '-=1.2');
-    tl.to('.nav', { autoAlpha: 1, duration: 0.6 }, '-=0.8');
+
     if (desc)       tl.to(desc,       { y: 0, autoAlpha: 1, duration: 0.8 }, '-=0.4');
     if (btn)        tl.to(btn,        { y: 0, autoAlpha: 1, duration: 0.7 }, '-=0.5');
     if (btnOutline) tl.to(btnOutline, { y: 0, autoAlpha: 1, duration: 0.7 }, '-=0.55');
     if (details.length) tl.to(details, { y: 0, autoAlpha: 1, stagger: 0.08, duration: 0.6 }, '-=0.5');
     if (stats.length)   tl.to(stats,   { y: 0, autoAlpha: 1, stagger: 0.12, duration: 0.6 }, '-=0.5');
 
+    /* 3 — REVEAL (first load: everything inside is hidden, so this shows
+       only the blank hero the intro builds on). */
+    if (!isTransition) gsap.set(container, { autoAlpha: 1 });
+
     return tl;
   }
 
+  /**
+   * gsap.from() for elements that also carry a CSS `transition` (hover
+   * effects). The CSS transition is switched off while GSAP drives the
+   * element — otherwise the two fight and the entrance lags — and is
+   * restored once the tween finishes.
+   */
+  function animFrom(targets, vars) {
+    var els = gsap.utils.toArray(targets);
+    if (!els.length) return null;
+    els.forEach(function (el) { el.style.transition = 'none'; });
+    if (!(vars.scrollTrigger && vars.scrollTrigger.scrub)) {
+      var userComplete = vars.onComplete;
+      vars.onComplete = function () {
+        els.forEach(function (el) { el.style.transition = ''; });
+        if (userComplete) userComplete.apply(this, arguments);
+      };
+    }
+    return gsap.from(els, vars);
+  }
   /* ╔══════════════════════════════════════════════════════════════╗
      ║  PAGE-SPECIFIC SCROLL ANIMATIONS                           ║
      ╚══════════════════════════════════════════════════════════════╝ */
@@ -412,31 +466,31 @@
       var aboutLink    = c.querySelector('.about-link');
       var aboutImage   = c.querySelector('.about-image');
 
-      if (aboutLabel)   gsap.from(aboutLabel,   { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: aboutLabel, start: 'top 85%' } });
-      if (aboutHeading) gsap.from(aboutHeading, { y: 60, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: aboutHeading, start: 'top 85%' } });
-      if (aboutBody)    gsap.from(aboutBody,    { y: 30, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: aboutBody, start: 'top 85%' } });
-      if (aboutLink)    gsap.from(aboutLink,    { y: 20, opacity: 0, duration: 0.7, ease: 'expo.out', scrollTrigger: { trigger: aboutLink, start: 'top 90%' } });
+      if (aboutLabel)   animFrom(aboutLabel,   { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: aboutLabel, start: 'top 85%' } });
+      if (aboutHeading) animFrom(aboutHeading, { y: 60, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: aboutHeading, start: 'top 85%' } });
+      if (aboutBody)    animFrom(aboutBody,    { y: 30, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: aboutBody, start: 'top 85%' } });
+      if (aboutLink)    animFrom(aboutLink,    { y: 20, opacity: 0, duration: 0.7, ease: 'expo.out', scrollTrigger: { trigger: aboutLink, start: 'top 90%' } });
       if (aboutImage) {
-        gsap.from(aboutImage, { clipPath: 'inset(100% 0 0 0)', duration: 1.2, ease: 'expo.inOut', scrollTrigger: { trigger: aboutImage, start: 'top 80%' } });
+        animFrom(aboutImage, { clipPath: 'inset(100% 0 0 0)', duration: 1.2, ease: 'expo.inOut', scrollTrigger: { trigger: aboutImage, start: 'top 80%' } });
         var img = aboutImage.querySelector('img');
-        if (img) gsap.from(img, { scale: 1.3, duration: 1.4, ease: 'expo.out', scrollTrigger: { trigger: aboutImage, start: 'top 80%' } });
+        if (img) animFrom(img, { scale: 1.3, duration: 1.4, ease: 'expo.out', scrollTrigger: { trigger: aboutImage, start: 'top 80%' } });
       }
 
       var servicesLabel  = c.querySelector('.services-label');
       var servicesHeader = c.querySelector('.services-header h2');
-      if (servicesLabel)  gsap.from(servicesLabel,  { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: servicesLabel, start: 'top 85%' } });
-      if (servicesHeader) gsap.from(servicesHeader, { y: 40, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: servicesHeader, start: 'top 85%' } });
-      gsap.from(gsap.utils.toArray(c.querySelectorAll('.service-card')), {
+      if (servicesLabel)  animFrom(servicesLabel,  { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: servicesLabel, start: 'top 85%' } });
+      if (servicesHeader) animFrom(servicesHeader, { y: 40, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: servicesHeader, start: 'top 85%' } });
+      animFrom(gsap.utils.toArray(c.querySelectorAll('.service-card')), {
         y: 50, opacity: 0, duration: 0.8, ease: 'expo.out', stagger: 0.12,
         scrollTrigger: { trigger: c.querySelector('.services-grid'), start: 'top 85%' }
       });
 
       var buildsLabel  = c.querySelector('.builds-label');
       var buildsHeader = c.querySelector('.builds-header h2');
-      if (buildsLabel)  gsap.from(buildsLabel,  { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: buildsLabel, start: 'top 85%' } });
-      if (buildsHeader) gsap.from(buildsHeader, { y: 40, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: buildsHeader, start: 'top 85%' } });
+      if (buildsLabel)  animFrom(buildsLabel,  { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: buildsLabel, start: 'top 85%' } });
+      if (buildsHeader) animFrom(buildsHeader, { y: 40, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: buildsHeader, start: 'top 85%' } });
       var buildCards = gsap.utils.toArray(c.querySelectorAll('.build-card'));
-      gsap.from(buildCards, {
+      animFrom(buildCards, {
         y: 60, opacity: 0, scale: 0.92, duration: 0.9, ease: 'expo.out', stagger: 0.08,
         scrollTrigger: { trigger: c.querySelector('.builds-grid'), start: 'top 85%' }
       });
@@ -451,18 +505,18 @@
 
       var whyH2    = c.querySelector('.why h2');
       var whyIntro = c.querySelector('.why-intro');
-      if (whyH2)    gsap.from(whyH2,    { y: 50, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: whyH2, start: 'top 85%' } });
-      if (whyIntro) gsap.from(whyIntro, { y: 30, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: whyIntro, start: 'top 85%' } });
-      gsap.from(gsap.utils.toArray(c.querySelectorAll('.why-item')), {
+      if (whyH2)    animFrom(whyH2,    { y: 50, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: whyH2, start: 'top 85%' } });
+      if (whyIntro) animFrom(whyIntro, { y: 30, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: whyIntro, start: 'top 85%' } });
+      animFrom(gsap.utils.toArray(c.querySelectorAll('.why-item')), {
         x: -40, opacity: 0, duration: 0.7, ease: 'expo.out', stagger: 0.06,
         scrollTrigger: { trigger: c.querySelector('.why-list'), start: 'top 88%' }
       });
 
       var testLabel  = c.querySelector('.testimonials-label');
       var testHeader = c.querySelector('.testimonials-header h2');
-      if (testLabel)  gsap.from(testLabel,  { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: testLabel, start: 'top 85%' } });
-      if (testHeader) gsap.from(testHeader, { y: 40, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: testHeader, start: 'top 85%' } });
-      gsap.from(gsap.utils.toArray(c.querySelectorAll('.testimonial-card')), {
+      if (testLabel)  animFrom(testLabel,  { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: testLabel, start: 'top 85%' } });
+      if (testHeader) animFrom(testHeader, { y: 40, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: testHeader, start: 'top 85%' } });
+      animFrom(gsap.utils.toArray(c.querySelectorAll('.testimonial-card')), {
         y: 40, opacity: 0, duration: 0.8, ease: 'expo.out', stagger: 0.1,
         scrollTrigger: { trigger: c.querySelector('.testimonials-grid'), start: 'top 88%' }
       });
@@ -470,9 +524,9 @@
       var ctaTitle = c.querySelector('.cta-title');
       var ctaP     = c.querySelector('.cta-band p');
       var ctaBtn   = c.querySelector('.cta-band .hero-btn');
-      if (ctaTitle) gsap.from(ctaTitle, { scale: 0.7, opacity: 0, ease: 'none', scrollTrigger: { trigger: c.querySelector('.cta-band'), start: 'top 85%', end: 'top 35%', scrub: true } });
-      if (ctaP)     gsap.from(ctaP,     { y: 30, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaP, start: 'top 85%' } });
-      if (ctaBtn)   gsap.from(ctaBtn,   { y: 20, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaBtn, start: 'top 90%' } });
+      if (ctaTitle) animFrom(ctaTitle, { scale: 0.7, opacity: 0, ease: 'none', scrollTrigger: { trigger: c.querySelector('.cta-band'), start: 'top 85%', end: 'top 35%', scrub: true } });
+      if (ctaP)     animFrom(ctaP,     { y: 30, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaP, start: 'top 85%' } });
+      if (ctaBtn)   animFrom(ctaBtn,   { y: 20, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaBtn, start: 'top 90%' } });
     },
 
     about: function (c) {
@@ -493,47 +547,47 @@
 
       var storyImg  = c.querySelector('.about-story-img');
       var storyText = c.querySelector('.about-story-text');
-      if (storyImg)  gsap.from(storyImg,  { x: -60, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.about-story'), start: 'top 78%' } });
-      if (storyText) gsap.from(storyText, { x: 60, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.about-story'), start: 'top 78%' } });
+      if (storyImg)  animFrom(storyImg,  { x: -60, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.about-story'), start: 'top 78%' } });
+      if (storyText) animFrom(storyText, { x: 60, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.about-story'), start: 'top 78%' } });
 
       var teamLabel = c.querySelector('.team-label');
       var teamH2    = c.querySelector('.team h2');
-      if (teamLabel) gsap.from(teamLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.team'), start: 'top 82%' } });
-      if (teamH2)    gsap.from(teamH2,    { y: 40, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.team'), start: 'top 80%' } });
+      if (teamLabel) animFrom(teamLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.team'), start: 'top 82%' } });
+      if (teamH2)    animFrom(teamH2,    { y: 40, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.team'), start: 'top 80%' } });
       gsap.utils.toArray(c.querySelectorAll('.team-card')).forEach(function (card, i) {
-        gsap.from(card, { y: 60, opacity: 0, scale: 0.96, duration: 0.9, ease: 'expo.out', delay: i * 0.15, scrollTrigger: { trigger: c.querySelector('.team-grid'), start: 'top 80%' } });
+        animFrom(card, { y: 60, opacity: 0, scale: 0.96, duration: 0.9, ease: 'expo.out', delay: i * 0.15, scrollTrigger: { trigger: c.querySelector('.team-grid'), start: 'top 80%' } });
       });
 
       var valLabel = c.querySelector('.values-label');
       var valH2    = c.querySelector('.values h2');
-      if (valLabel) gsap.from(valLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.values'), start: 'top 82%' } });
-      if (valH2)    gsap.from(valH2,    { y: 40, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.values'), start: 'top 80%' } });
+      if (valLabel) animFrom(valLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.values'), start: 'top 82%' } });
+      if (valH2)    animFrom(valH2,    { y: 40, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.values'), start: 'top 80%' } });
       gsap.utils.toArray(c.querySelectorAll('.value-card')).forEach(function (card, i) {
-        gsap.from(card, { y: 50, opacity: 0, scale: 0.96, duration: 0.8, ease: 'expo.out', delay: i * 0.12, scrollTrigger: { trigger: c.querySelector('.values-grid'), start: 'top 82%' } });
+        animFrom(card, { y: 50, opacity: 0, scale: 0.96, duration: 0.8, ease: 'expo.out', delay: i * 0.12, scrollTrigger: { trigger: c.querySelector('.values-grid'), start: 'top 82%' } });
       });
 
       var awLabel  = c.querySelector('.awards-label');
       var awH2     = c.querySelector('.awards-header h2');
       var awP      = c.querySelector('.awards-header p');
-      if (awLabel) gsap.from(awLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.awards'), start: 'top 82%' } });
-      if (awH2)    gsap.from(awH2,    { y: 40, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.awards'), start: 'top 80%' } });
-      if (awP)     gsap.from(awP,     { y: 25, opacity: 0, duration: 0.7, ease: 'expo.out', scrollTrigger: { trigger: awP, start: 'top 85%' } });
+      if (awLabel) animFrom(awLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.awards'), start: 'top 82%' } });
+      if (awH2)    animFrom(awH2,    { y: 40, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.awards'), start: 'top 80%' } });
+      if (awP)     animFrom(awP,     { y: 25, opacity: 0, duration: 0.7, ease: 'expo.out', scrollTrigger: { trigger: awP, start: 'top 85%' } });
       gsap.utils.toArray(c.querySelectorAll('.award-item')).forEach(function (item, i) {
-        gsap.from(item, { x: -40, opacity: 0, duration: 0.8, ease: 'expo.out', delay: i * 0.1, scrollTrigger: { trigger: c.querySelector('.awards-list'), start: 'top 82%' } });
+        animFrom(item, { x: -40, opacity: 0, duration: 0.8, ease: 'expo.out', delay: i * 0.1, scrollTrigger: { trigger: c.querySelector('.awards-list'), start: 'top 82%' } });
       });
 
       var ctaTitle = c.querySelector('.cta-title');
       var ctaP     = c.querySelector('.cta-band p');
       var ctaBtn   = c.querySelector('.cta-band .hero-btn');
-      if (ctaTitle) gsap.from(ctaTitle, { scale: 0.75, opacity: 0, ease: 'none', scrollTrigger: { trigger: c.querySelector('.cta-band'), start: 'top 85%', end: 'top 35%', scrub: true } });
-      if (ctaP)     gsap.from(ctaP,     { y: 30, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaP, start: 'top 85%' } });
-      if (ctaBtn)   gsap.from(ctaBtn,   { y: 20, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaBtn, start: 'top 90%' } });
+      if (ctaTitle) animFrom(ctaTitle, { scale: 0.75, opacity: 0, ease: 'none', scrollTrigger: { trigger: c.querySelector('.cta-band'), start: 'top 85%', end: 'top 35%', scrub: true } });
+      if (ctaP)     animFrom(ctaP,     { y: 30, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaP, start: 'top 85%' } });
+      if (ctaBtn)   animFrom(ctaBtn,   { y: 20, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaBtn, start: 'top 90%' } });
     },
 
     builds: function (c) {
       var cards = gsap.utils.toArray(c.querySelectorAll('.project-card'));
       cards.forEach(function (card, i) {
-        gsap.from(card, {
+        animFrom(card, {
           y: 50, opacity: 0, scale: 0.96, duration: 0.9, ease: 'expo.out',
           delay: i * 0.08,
           scrollTrigger: { trigger: c.querySelector('.projects-grid'), start: 'top 82%' }
@@ -543,19 +597,19 @@
       var ctaH2  = c.querySelector('.cta-band h2');
       var ctaP   = c.querySelector('.cta-band p');
       var ctaBtn = c.querySelector('.cta-band .hero-btn');
-      if (ctaH2)  gsap.from(ctaH2,  { scale: 0.75, opacity: 0, ease: 'none', scrollTrigger: { trigger: c.querySelector('.cta-band'), start: 'top 85%', end: 'top 35%', scrub: true } });
-      if (ctaP)   gsap.from(ctaP,   { y: 30, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaP, start: 'top 85%' } });
-      if (ctaBtn) gsap.from(ctaBtn, { y: 20, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaBtn, start: 'top 90%' } });
+      if (ctaH2)  animFrom(ctaH2,  { scale: 0.75, opacity: 0, ease: 'none', scrollTrigger: { trigger: c.querySelector('.cta-band'), start: 'top 85%', end: 'top 35%', scrub: true } });
+      if (ctaP)   animFrom(ctaP,   { y: 30, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaP, start: 'top 85%' } });
+      if (ctaBtn) animFrom(ctaBtn, { y: 20, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaBtn, start: 'top 90%' } });
     },
 
     services: function (c) {
       var introLabel = c.querySelector('.services-intro .section-label');
       var introH2    = c.querySelector('.services-intro h2');
       var introP     = c.querySelector('.services-intro p');
-      if (introLabel) gsap.from(introLabel, { y: 16, opacity: 0, duration: 0.7, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.services-intro'), start: 'top 84%' } });
-      if (introH2)    gsap.from(introH2,    { y: 40, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: introH2, start: 'top 86%' } });
-      if (introP)     gsap.from(introP,     { y: 25, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: introP, start: 'top 88%' } });
-      gsap.from(gsap.utils.toArray(c.querySelectorAll('.services-quicknav a')), {
+      if (introLabel) animFrom(introLabel, { y: 16, opacity: 0, duration: 0.7, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.services-intro'), start: 'top 84%' } });
+      if (introH2)    animFrom(introH2,    { y: 40, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: introH2, start: 'top 86%' } });
+      if (introP)     animFrom(introP,     { y: 25, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: introP, start: 'top 88%' } });
+      animFrom(gsap.utils.toArray(c.querySelectorAll('.services-quicknav a')), {
         y: 16, opacity: 0, duration: 0.6, ease: 'expo.out', stagger: 0.1,
         scrollTrigger: { trigger: c.querySelector('.services-quicknav'), start: 'top 90%' }
       });
@@ -563,21 +617,21 @@
       c.querySelectorAll('.svc-panel').forEach(function (panel) {
         var inner = panel.querySelector('.svc-panel-inner');
         var img   = panel.querySelector('.svc-panel-img img');
-        if (inner) gsap.from(inner, { y: 64, opacity: 0, duration: 1.15, ease: 'expo.out', scrollTrigger: { trigger: panel, start: 'top 82%' } });
+        if (inner) animFrom(inner, { y: 64, opacity: 0, duration: 1.15, ease: 'expo.out', scrollTrigger: { trigger: panel, start: 'top 82%' } });
         if (img && isDesktop())   gsap.to(img, { scale: 1.08, ease: 'none', scrollTrigger: { trigger: panel, start: 'top bottom', end: 'bottom top', scrub: true } });
       });
 
       var procLabel = c.querySelector('.process-header .section-label');
       var procH2    = c.querySelector('.process-header h2');
       var procP     = c.querySelector('.process-header p');
-      if (procLabel) gsap.from(procLabel, { y: 16, opacity: 0, duration: 0.7, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.process-header'), start: 'top 84%' } });
-      if (procH2)    gsap.from(procH2,    { y: 50, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: procH2, start: 'top 86%' } });
-      if (procP)     gsap.from(procP,     { y: 25, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: procP, start: 'top 88%' } });
-      gsap.from(gsap.utils.toArray(c.querySelectorAll('.process-step')), {
+      if (procLabel) animFrom(procLabel, { y: 16, opacity: 0, duration: 0.7, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.process-header'), start: 'top 84%' } });
+      if (procH2)    animFrom(procH2,    { y: 50, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: procH2, start: 'top 86%' } });
+      if (procP)     animFrom(procP,     { y: 25, opacity: 0, duration: 0.8, ease: 'expo.out', scrollTrigger: { trigger: procP, start: 'top 88%' } });
+      animFrom(gsap.utils.toArray(c.querySelectorAll('.process-step')), {
         y: 44, opacity: 0, duration: 0.9, ease: 'expo.out', stagger: 0.12,
         scrollTrigger: { trigger: c.querySelector('.process-track'), start: 'top 80%' }
       });
-      gsap.from(gsap.utils.toArray(c.querySelectorAll('.process-step-num')), {
+      animFrom(gsap.utils.toArray(c.querySelectorAll('.process-step-num')), {
         scale: 0.5, opacity: 0, duration: 0.6, ease: 'back.out(2)', stagger: 0.12,
         scrollTrigger: { trigger: c.querySelector('.process-track'), start: 'top 80%' }
       });
@@ -585,14 +639,14 @@
       var ctaTitle = c.querySelector('.cta-title');
       var ctaP     = c.querySelector('.cta-band p');
       var ctaBtn   = c.querySelector('.cta-band .hero-btn');
-      if (ctaTitle) gsap.from(ctaTitle, { scale: 0.75, opacity: 0, ease: 'none', scrollTrigger: { trigger: c.querySelector('.cta-band'), start: 'top 85%', end: 'top 35%', scrub: true } });
-      if (ctaP)     gsap.from(ctaP,     { y: 30, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaP, start: 'top 85%' } });
-      if (ctaBtn)   gsap.from(ctaBtn,   { y: 20, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaBtn, start: 'top 90%' } });
+      if (ctaTitle) animFrom(ctaTitle, { scale: 0.75, opacity: 0, ease: 'none', scrollTrigger: { trigger: c.querySelector('.cta-band'), start: 'top 85%', end: 'top 35%', scrub: true } });
+      if (ctaP)     animFrom(ctaP,     { y: 30, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaP, start: 'top 85%' } });
+      if (ctaBtn)   animFrom(ctaBtn,   { y: 20, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaBtn, start: 'top 90%' } });
     },
 
     project: function (c) {
       var infoItems = gsap.utils.toArray(c.querySelectorAll('.project-info-item'));
-      gsap.from(infoItems, {
+      animFrom(infoItems, {
         y: 30, opacity: 0, duration: 0.7, ease: 'expo.out', stagger: 0.08,
         scrollTrigger: { trigger: c.querySelector('.project-info-bar'), start: 'top 88%' }
       });
@@ -601,24 +655,24 @@
       var overviewH2    = c.querySelector('.overview h2');
       var overviewPs    = gsap.utils.toArray(c.querySelectorAll('.overview p'));
       var overviewImg   = c.querySelector('.overview-image');
-      if (overviewLabel) gsap.from(overviewLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: overviewLabel, start: 'top 85%' } });
-      if (overviewH2)    gsap.from(overviewH2,    { y: 50, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: overviewH2, start: 'top 85%' } });
-      if (overviewPs.length) gsap.from(overviewPs, { y: 30, opacity: 0, duration: 0.8, ease: 'expo.out', stagger: 0.12, scrollTrigger: { trigger: overviewPs[0], start: 'top 88%' } });
+      if (overviewLabel) animFrom(overviewLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: overviewLabel, start: 'top 85%' } });
+      if (overviewH2)    animFrom(overviewH2,    { y: 50, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: overviewH2, start: 'top 85%' } });
+      if (overviewPs.length) animFrom(overviewPs, { y: 30, opacity: 0, duration: 0.8, ease: 'expo.out', stagger: 0.12, scrollTrigger: { trigger: overviewPs[0], start: 'top 88%' } });
       if (overviewImg) {
-        gsap.from(overviewImg, { clipPath: 'inset(100% 0 0 0)', duration: 1.2, ease: 'expo.inOut', scrollTrigger: { trigger: overviewImg, start: 'top 80%' } });
+        animFrom(overviewImg, { clipPath: 'inset(100% 0 0 0)', duration: 1.2, ease: 'expo.inOut', scrollTrigger: { trigger: overviewImg, start: 'top 80%' } });
         var oImg = overviewImg.querySelector('img');
-        if (oImg) gsap.from(oImg, { scale: 1.3, duration: 1.4, ease: 'expo.out', scrollTrigger: { trigger: overviewImg, start: 'top 80%' } });
+        if (oImg) animFrom(oImg, { scale: 1.3, duration: 1.4, ease: 'expo.out', scrollTrigger: { trigger: overviewImg, start: 'top 80%' } });
       }
 
       var hlLabel = c.querySelector('.highlights-label');
       var hlH2    = c.querySelector('.highlights-header h2');
-      if (hlLabel) gsap.from(hlLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: hlLabel, start: 'top 85%' } });
-      if (hlH2)    gsap.from(hlH2,    { y: 40, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: hlH2, start: 'top 85%' } });
+      if (hlLabel) animFrom(hlLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: hlLabel, start: 'top 85%' } });
+      if (hlH2)    animFrom(hlH2,    { y: 40, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: hlH2, start: 'top 85%' } });
 
       var bentoItems = gsap.utils.toArray(c.querySelectorAll('.bento-item'));
       bentoItems.forEach(function (item, i) {
         var isCard = item.classList.contains('bento-card');
-        gsap.from(item, {
+        animFrom(item, {
           y: isCard ? 40 : 60,
           opacity: 0,
           scale: isCard ? 1 : 0.94,
@@ -635,12 +689,12 @@
 
       var galLabel = c.querySelector('.gallery-label');
       var galH2    = c.querySelector('.gallery-header h2');
-      if (galLabel) gsap.from(galLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: galLabel, start: 'top 85%' } });
-      if (galH2)    gsap.from(galH2,    { y: 40, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: galH2, start: 'top 85%' } });
+      if (galLabel) animFrom(galLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: galLabel, start: 'top 85%' } });
+      if (galH2)    animFrom(galH2,    { y: 40, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: galH2, start: 'top 85%' } });
 
       var galItems = gsap.utils.toArray(c.querySelectorAll('.gallery-item'));
       galItems.forEach(function (item) {
-        gsap.from(item, {
+        animFrom(item, {
           y: 40, opacity: 0, duration: 0.8, ease: 'expo.out',
           scrollTrigger: { trigger: item, start: 'top 92%' }
         });
@@ -649,11 +703,11 @@
       var specLabel = c.querySelector('.specs-label');
       var specH2    = c.querySelector('.specs-text h2');
       var specP     = c.querySelector('.specs-text p');
-      if (specLabel) gsap.from(specLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.specs'), start: 'top 82%' } });
-      if (specH2)    gsap.from(specH2,    { y: 40, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.specs'), start: 'top 80%' } });
-      if (specP)     gsap.from(specP,     { y: 25, opacity: 0, duration: 0.7, ease: 'expo.out', scrollTrigger: { trigger: specP, start: 'top 85%' } });
+      if (specLabel) animFrom(specLabel, { y: 20, opacity: 0, duration: 0.6, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.specs'), start: 'top 82%' } });
+      if (specH2)    animFrom(specH2,    { y: 40, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.specs'), start: 'top 80%' } });
+      if (specP)     animFrom(specP,     { y: 25, opacity: 0, duration: 0.7, ease: 'expo.out', scrollTrigger: { trigger: specP, start: 'top 85%' } });
       var specItems = gsap.utils.toArray(c.querySelectorAll('.spec-item'));
-      gsap.from(specItems, {
+      animFrom(specItems, {
         x: 30, opacity: 0, duration: 0.7, ease: 'expo.out', stagger: 0.05,
         scrollTrigger: { trigger: c.querySelector('.specs-list'), start: 'top 82%' }
       });
@@ -661,21 +715,21 @@
       var ctaTitle = c.querySelector('.cta-title');
       var ctaP     = c.querySelector('.cta-band p');
       var ctaBtns  = c.querySelector('.cta-actions');
-      if (ctaTitle) gsap.from(ctaTitle, { scale: 0.75, opacity: 0, ease: 'none', scrollTrigger: { trigger: c.querySelector('.cta-band'), start: 'top 85%', end: 'top 35%', scrub: true } });
-      if (ctaP)     gsap.from(ctaP,     { y: 30, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaP, start: 'top 85%' } });
-      if (ctaBtns)  gsap.from(ctaBtns,  { y: 20, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaBtns, start: 'top 90%' } });
+      if (ctaTitle) animFrom(ctaTitle, { scale: 0.75, opacity: 0, ease: 'none', scrollTrigger: { trigger: c.querySelector('.cta-band'), start: 'top 85%', end: 'top 35%', scrub: true } });
+      if (ctaP)     animFrom(ctaP,     { y: 30, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaP, start: 'top 85%' } });
+      if (ctaBtns)  animFrom(ctaBtns,  { y: 20, opacity: 0, duration: 0.8, immediateRender: false, scrollTrigger: { trigger: ctaBtns, start: 'top 90%' } });
     },
 
     contact: function (c) {
       var info = c.querySelector('.contact-info');
       var form = c.querySelector('.contact-form');
-      if (info) gsap.from(info, { x: -40, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.contact-layout'), start: 'top 80%' } });
-      if (form) gsap.from(form, { x: 40, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.contact-layout'), start: 'top 80%' } });
+      if (info) animFrom(info, { x: -40, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.contact-layout'), start: 'top 80%' } });
+      if (form) animFrom(form, { x: 40, opacity: 0, duration: 1, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.contact-layout'), start: 'top 80%' } });
 
       var projHeader = c.querySelector('.contact-projects-header');
-      if (projHeader) gsap.from(projHeader, { y: 30, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.contact-projects'), start: 'top 82%' } });
+      if (projHeader) animFrom(projHeader, { y: 30, opacity: 0, duration: 0.9, ease: 'expo.out', scrollTrigger: { trigger: c.querySelector('.contact-projects'), start: 'top 82%' } });
       gsap.utils.toArray(c.querySelectorAll('.project-card')).forEach(function (card, i) {
-        gsap.from(card, { y: 50, opacity: 0, scale: 0.97, duration: 0.9, ease: 'expo.out', delay: i * 0.1, scrollTrigger: { trigger: c.querySelector('.projects-mini-grid'), start: 'top 82%' } });
+        animFrom(card, { y: 50, opacity: 0, scale: 0.97, duration: 0.9, ease: 'expo.out', delay: i * 0.1, scrollTrigger: { trigger: c.querySelector('.projects-mini-grid'), start: 'top 82%' } });
       });
     }
   };
@@ -684,55 +738,99 @@
      ║  INTERACTIVE FEATURES (re-initialised on transition)       ║
      ╚══════════════════════════════════════════════════════════════╝ */
 
+  /* ── Gallery lightbox: ONE instance, listeners bound once. Each project
+     page only hands it a new list of gallery items. It is created on
+     demand, so it also exists when the page was reached by a transition. ── */
+  var _lb = null;
+
+  function getLightbox() {
+    if (_lb && document.body.contains(_lb.el)) return _lb;
+    var el = document.getElementById('lightbox');
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'lightbox';
+      el.id = 'lightbox';
+      el.setAttribute('aria-hidden', 'true');
+      el.innerHTML =
+        '<button class="lightbox-close" aria-label="Close lightbox"><svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M6 18L18 6M6 6l12 12"/></svg></button>' +
+        '<button class="lightbox-nav lightbox-prev" aria-label="Previous image"><svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M15 19l-7-7 7-7"/></svg></button>' +
+        '<img class="lightbox-img" src="" alt="">' +
+        '<button class="lightbox-nav lightbox-next" aria-label="Next image"><svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>' +
+        '<div class="lightbox-counter"></div>';
+      document.body.appendChild(el);
+    }
+    _lb = {
+      el: el,
+      img: el.querySelector('.lightbox-img'),
+      counter: el.querySelector('.lightbox-counter'),
+      items: [],
+      current: 0
+    };
+    el.querySelector('.lightbox-close').addEventListener('click', closeLightbox);
+    el.querySelector('.lightbox-prev').addEventListener('click', function () { stepLightbox(-1); });
+    el.querySelector('.lightbox-next').addEventListener('click', function () { stepLightbox(1); });
+    el.addEventListener('click', function (e) { if (e.target === el) closeLightbox(); });
+    return _lb;
+  }
+
+  function showLightboxImage(idx) {
+    if (!_lb || !_lb.items.length) return;
+    _lb.current = (idx + _lb.items.length) % _lb.items.length;
+    var img = _lb.items[_lb.current].querySelector('img');
+    if (!img) return;
+    _lb.img.src = img.currentSrc || img.src;
+    _lb.img.alt = img.alt;
+    _lb.counter.textContent = (_lb.current + 1) + ' / ' + _lb.items.length;
+  }
+
+  function stepLightbox(dir) { if (_lb) showLightboxImage(_lb.current + dir); }
+
+  function lightboxOpen() { return !!(_lb && _lb.el.classList.contains('active')); }
+
+  function openLightbox(idx) {
+    showLightboxImage(idx);
+    _lb.el.classList.add('active');
+    _lb.el.setAttribute('aria-hidden', 'false');
+    document.body.style.overflow = 'hidden';
+  }
+
+  function closeLightbox() {
+    if (!lightboxOpen()) return;
+    _lb.el.classList.remove('active');
+    _lb.el.setAttribute('aria-hidden', 'true');
+    document.body.style.overflow = '';
+  }
+
+  /* Its styles live in project.css, which is unloaded on other pages —
+     so the element is removed when leaving and rebuilt when needed. */
+  function removeLightbox() {
+    closeLightbox();
+    var el = document.getElementById('lightbox');
+    if (el) el.remove();
+    _lb = null;
+  }
+
+  document.addEventListener('keydown', function (e) {
+    if (!lightboxOpen()) return;
+    if (e.key === 'Escape') closeLightbox();
+    if (e.key === 'ArrowLeft') stepLightbox(-1);
+    if (e.key === 'ArrowRight') stepLightbox(1);
+  });
+
   var pageInteractives = {
 
     project: function (c) {
-      var lightbox  = document.getElementById('lightbox');
-      if (!lightbox) return;
-      var lbImg     = lightbox.querySelector('.lightbox-img');
-      var lbCounter = lightbox.querySelector('.lightbox-counter');
-      var lbClose   = lightbox.querySelector('.lightbox-close');
-      var lbPrev    = lightbox.querySelector('.lightbox-prev');
-      var lbNext    = lightbox.querySelector('.lightbox-next');
-      var items     = gsap.utils.toArray(c.querySelectorAll('.gallery-item[data-lb]'));
-      var current   = 0;
-
-      function showImage(idx) {
-        current = idx;
-        var img = items[idx].querySelector('img');
-        lbImg.src = img.src;
-        lbImg.alt = img.alt;
-        lbCounter.textContent = (idx + 1) + ' / ' + items.length;
+      var items = gsap.utils.toArray(c.querySelectorAll('.gallery-item[data-lb]'));
+      if (items.length) {
+        var lb = getLightbox();
+        lb.items = items;
+        lb.current = 0;
+        items.forEach(function (item, i) {
+          item.addEventListener('click', function () { openLightbox(i); });
+        });
       }
-
-      function openLightbox(idx) {
-        showImage(idx);
-        lightbox.classList.add('active');
-        lightbox.setAttribute('aria-hidden', 'false');
-        document.body.style.overflow = 'hidden';
-      }
-
-      function closeLightbox() {
-        lightbox.classList.remove('active');
-        lightbox.setAttribute('aria-hidden', 'true');
-        document.body.style.overflow = '';
-      }
-
-      items.forEach(function (item, i) {
-        item.addEventListener('click', function () { openLightbox(i); });
-      });
-      lbClose.addEventListener('click', closeLightbox);
-      lbPrev.addEventListener('click', function () { showImage((current - 1 + items.length) % items.length); });
-      lbNext.addEventListener('click', function () { showImage((current + 1) % items.length); });
-      lightbox.addEventListener('click', function (e) { if (e.target === lightbox) closeLightbox(); });
-      document.addEventListener('keydown', function (e) {
-        if (!lightbox.classList.contains('active')) return;
-        if (e.key === 'Escape') closeLightbox();
-        if (e.key === 'ArrowLeft') lbPrev.click();
-        if (e.key === 'ArrowRight') lbNext.click();
-      });
+      initPlanCarousel(c);
     },
-
     builds: function (c) {
       var filterBtns   = c.querySelectorAll('.filter-btn[data-filter]');
       var projectCards = c.querySelectorAll('.project-card[data-category]');
@@ -784,14 +882,52 @@
      ║  INIT PAGE (hero + scroll animations + interactives)       ║
      ╚══════════════════════════════════════════════════════════════╝ */
 
-  function initPage(namespace, container, isTransition) {
-    window.scrollTo(0, 0);
+  /* Scroll memory so Back/Forward (and reload) return to where you were */
+  var _scrollByUrl = {};
+  var SCROLL_KEY = 'bh-scroll';
 
-    if (namespace === 'home') {
-      initHomeHero(container, isTransition);
-    } else {
-      initSubpageHero(container, isTransition);
+  window.addEventListener('pagehide', function () {
+    try {
+      sessionStorage.setItem(SCROLL_KEY, JSON.stringify({ url: location.pathname + location.search, y: window.scrollY }));
+    } catch (e) {}
+  });
+
+  /* Where a freshly loaded page should open: a #section, the remembered
+     position on reload / back, or the top (null). */
+  function firstLoadTarget() {
+    var hash = decodeURIComponent(location.hash.replace(/^#/, ''));
+    if (hash && document.getElementById(hash)) return { hash: hash };
+    try {
+      var nav = performance.getEntriesByType && performance.getEntriesByType('navigation')[0];
+      if (nav && (nav.type === 'reload' || nav.type === 'back_forward')) {
+        var saved = JSON.parse(sessionStorage.getItem(SCROLL_KEY) || 'null');
+        if (saved && saved.url === location.pathname + location.search && saved.y > 0) return { y: saved.y };
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function scrollToTarget(target) {
+    if (target.hash) {
+      var el = document.getElementById(target.hash);
+      if (el) el.scrollIntoView();
+    } else if (typeof target.y === 'number') {
+      window.scrollTo(0, target.y);
     }
+  }
+
+  /**
+   * @param target  null → open at the top and play the hero entrance.
+   *                { hash } / { y } → open at that position; the hero
+   *                entrance is completed instantly (it is off-screen) and
+   *                the page simply fades in.
+   */
+  function initPage(namespace, container, isTransition, target) {
+    if (!target) window.scrollTo(0, 0);
+
+    _heroTl = namespace === 'home'
+      ? initHomeHero(container, isTransition)
+      : initSubpageHero(container, isTransition);
 
     if (!prefersReduced && pageAnimations[namespace]) {
       pageAnimations[namespace](container);
@@ -804,23 +940,24 @@
     initNavScrollState();
     updateActiveNav(namespace);
 
-    /* Re-measure ScrollTriggers once layout has settled. Without this, after
-       a Barba page transition the new triggers are registered but their
-       cached positions can be off (the previous page's layout was active
-       when they were created), causing `from()` animations to stay stuck
-       in their hidden state when the trigger element is already in view.
-       Two RAFs ensure styles + images have laid out before measuring. */
-    requestAnimationFrame(function () {
-      requestAnimationFrame(function () {
-        if (typeof ScrollTrigger !== 'undefined' && ScrollTrigger.refresh) {
-          ScrollTrigger.refresh();
-        }
-      });
+    if (target) {
+      if (_heroTl) {
+        _heroTl.progress(1);
+        gsap.fromTo(container, { autoAlpha: 0 }, { autoAlpha: 1, duration: 0.4, ease: 'power2.out' });
+      }
+      document.body.style.overflow = '';
+      ScrollTrigger.refresh();
+      scrollToTarget(target);
+    }
+
+    /* Re-measure ScrollTriggers once layout has settled (styles + images
+       laid out), then re-apply the target position against final layout. */
+    refreshSoon(function () {
+      if (target) scrollToTarget(target);
     });
   }
-
   /* ╔══════════════════════════════════════════════════════════════╗
-     ║  BARBA.JS INIT                                             ║
+     ║  PAGE TITLES + PLAN CAROUSEL                                ║
      ╚══════════════════════════════════════════════════════════════╝ */
 
   var PAGE_TITLES = {
@@ -883,220 +1020,109 @@
     show(0);
   }
 
-  var projectInteractives = pageInteractives.project;
-  pageInteractives.project = function (c) {
-    projectInteractives(c);
-    initPlanCarousel(c);
-  };
-
   pageAnimations.listing = pageAnimations.project;
-  pageInteractives.listing = function (c) {
-    pageInteractives.project(c);
-  };
+  pageInteractives.listing = pageInteractives.project;
+
+  /* ╔══════════════════════════════════════════════════════════════╗
+     ║  BARBA.JS INIT — sequential transitions                     ║
+     ╚══════════════════════════════════════════════════════════════╝ */
+
+  var _stylesReady = null;
+
+  function urlKey(url) {
+    return (url && (url.path || url.href)) || location.pathname;
+  }
 
   barba.init({
     preventRunning: true,
+    timeout: 8000,
     transitions: [{
-      name: 'hero-crossfade',
-      sync: true,
+      name: 'fade',
 
       once: function (data) {
-        initPage(data.next.namespace, data.next.container, false);
+        initPage(data.next.namespace, data.next.container, false, firstLoadTarget());
       },
 
+      before: function () {
+        root.classList.add('is-loading');
+      },
+
+      /* Old page fades out on its own. */
       leave: function (data) {
-        var scrollPos = window.scrollY;
+        _scrollByUrl[urlKey(data.current.url)] = window.scrollY;
+        closeLightbox();
+        if (prefersReduced) return;
+        return gsap.to(data.current.container, { autoAlpha: 0, duration: 0.35, ease: 'power2.inOut' });
+      },
 
-        var oldHero = data.current.container.querySelector('.hero');
-        var oldHeroContainer = data.current.container.querySelector('.hero-container');
-        var heroImg = data.current.container.querySelector('.hero-bg img');
-        if (oldHero) {
-          var cs = getComputedStyle(oldHero);
-          oldHero.style.padding = cs.padding;
-          oldHero.style.height = cs.height;
-          oldHero.style.minHeight = cs.minHeight;
-          oldHero.style.overflow = cs.overflow;
-        }
-        if (oldHeroContainer) {
-          var cs2 = getComputedStyle(oldHeroContainer);
-          oldHeroContainer.style.minHeight = cs2.minHeight;
-          oldHeroContainer.style.borderRadius = cs2.borderRadius;
-          oldHeroContainer.style.overflow = cs2.overflow;
-        }
-        var heroBgDiv = data.current.container.querySelector('.hero-bg');
-        if (heroBgDiv) {
-          var cs4 = getComputedStyle(heroBgDiv);
-          heroBgDiv.style.position = cs4.position;
-          heroBgDiv.style.inset = cs4.inset;
-          heroBgDiv.style.zIndex = cs4.zIndex;
-          heroBgDiv.style.overflow = cs4.overflow;
-        }
-        if (heroImg) {
-          var cs3 = getComputedStyle(heroImg);
-          heroImg.style.height = cs3.height;
-          heroImg.style.objectPosition = cs3.objectPosition;
-          heroImg.style.transform = cs3.transform;
-        }
-
+      /* Nothing is visible now: tear the old page down. */
+      afterLeave: function (data) {
+        killHero();
         killScrollTriggers();
-
+        removeLightbox();
+        data.current.container.style.display = 'none';
+        document.body.style.overflow = '';
         var nav = document.querySelector('.nav');
         if (nav) nav.classList.remove('scrolled');
-
-        gsap.set(data.current.container, {
-          position: 'fixed', top: -scrollPos + 'px', left: 0, width: '100%', zIndex: 0
-        });
-
         window.scrollTo(0, 0);
-
-        _nextHeroImageReady = waitForHeroImage(data.next.container, 3000);
-
-        var container = data.current.container;
-        var done = this.async();
-        _nextHeroImageReady.then(function () {
-          gsap.to(container, {
-            opacity: 0, duration: 0.6, ease: 'power2.inOut',
-            onComplete: done
-          });
-        });
       },
 
+      /* Still nothing visible: swap page styles for the incoming page. */
+      beforeEnter: function (data) {
+        gsap.set(data.next.container, { autoAlpha: 0 });
+        _stylesReady = swapPageStyles(data.next.html);
+        var m = (data.next.html || '').match(/<title[^>]*>([^<]+)<\/title>/i);
+        document.title = (m && m[1]) || PAGE_TITLES[data.next.namespace] || document.title;
+      },
+
+      /* Wait for styles + a decoded hero image, then Hide → Build → Reveal. */
       enter: function (data) {
-        killScrollTriggers();
-
-        var rawHtml = data.next.html || '';
-        if (rawHtml) {
-          var parser = new DOMParser();
-          var newDoc = parser.parseFromString(rawHtml, 'text/html');
-
-          /* Inject the incoming page's <style> so section-specific CSS is
-             available. Both old and new styles coexist during the cross-fade;
-             the swap happens in `after`. */
-          var newStyle = newDoc.querySelector('head style');
-          if (newStyle) {
-            var injected = document.createElement('style');
-            injected.setAttribute('data-barba-style', 'next');
-            injected.textContent = newStyle.textContent;
-            document.head.appendChild(injected);
-          }
-
-          /* Inject any external stylesheets the incoming page needs that
-             aren't already loaded (e.g. project.css when navigating to a
-             project detail page from the homepage or projects grid). */
-          var newLinks = newDoc.querySelectorAll('link[rel="stylesheet"]');
-          newLinks.forEach(function (link) {
-            var href = link.getAttribute('href');
-            if (!href) return;
-            var already = document.querySelector('link[rel="stylesheet"][href="' + href + '"]');
-            if (!already) {
-              var el = document.createElement('link');
-              el.rel = 'stylesheet';
-              el.href = href;
-              el.setAttribute('data-barba-css', 'injected');
-              document.head.appendChild(el);
-            }
-          });
+        var c  = data.next.container;
+        var ns = data.next.namespace;
+        /* Barba drops the #section from the URL, so read it off the clicked link. */
+        var hash = '';
+        if (data.trigger && typeof data.trigger !== 'string' && data.trigger.hash) {
+          hash = decodeURIComponent(data.trigger.hash.replace(/^#/, ''));
+        } else if (data.next.url && data.next.url.hash) {
+          hash = data.next.url.hash;
         }
+        var viaHistory = typeof data.trigger === 'string' && data.trigger !== 'barba';
+        var target = null;
 
-        /* Pre-hide ALL hero text so only the background image is visible
-           during the cross-fade. Hiding .hero-content covers every child
-           (including home-only elements like .hero-detail). Elements outside
-           .hero-content (overlay, stats badge, scroll-hint, title spans) are
-           hidden individually. The hero entrance plays in `after`. */
-        var c = data.next.container;
-        var overlay     = c.querySelector('.hero-overlay');
-        var heroContent = c.querySelector('.hero-content');
-        var stats       = c.querySelector('.hero-stats');
-        var scrollHint  = c.querySelector('.hero-scroll-hint');
-        var titleSpans  = c.querySelectorAll('.hero-title-line span');
-
-        if (overlay)     gsap.set(overlay,     { opacity: 0 });
-        if (heroContent) gsap.set(heroContent, { autoAlpha: 0 });
-        if (stats)       gsap.set(stats,       { autoAlpha: 0 });
-        if (scrollHint)  gsap.set(scrollHint,  { autoAlpha: 0 });
-        if (titleSpans.length) gsap.set(titleSpans, { yPercent: 115 });
-
-        if (data.next.namespace === 'home') {
-          var homeBg = c.querySelector('.hero-bg');
-          if (homeBg) gsap.set(homeBg, { clipPath: 'inset(12px round 28px)' });
-        } else {
-          /* Pin the incoming sub-page hero to its correct layout so the
-             home page's broad .hero overrides can't shift it during the
-             cross-fade. Cleared in `after` once styles are swapped.
-             Padding must match the current viewport's CSS (8/10/12px) so
-             clearing the inline override in `after` doesn't cause a visible
-             resize jolt — especially on mobile where the difference is most
-             noticeable because the hero fills the screen. */
-          var newHero = c.querySelector('.hero');
-          var newHeroImg = c.querySelector('.hero-bg img');
-          var heroPad = window.matchMedia('(max-width: 640px)').matches ? '8px'
-                      : window.matchMedia('(max-width: 840px)').matches ? '10px'
-                      : '12px';
-          if (newHero) {
-            newHero.style.padding = heroPad;
-            newHero.style.height = 'auto';
-          }
-          if (newHeroImg) {
-            newHeroImg.style.objectPosition = data.next.namespace === 'project' ? 'center 40%' : 'center 70%';
-            gsap.set(newHeroImg, { yPercent: -10 });
+        if (viaHistory) {
+          var y = _scrollByUrl[urlKey(data.next.url)];
+          if (y > 0) target = { y: y };
+        } else if (hash) {
+          target = { hash: hash };
+          if (!location.hash) {
+            try { history.replaceState(history.state, '', location.pathname + location.search + '#' + hash); } catch (e) {}
           }
         }
 
-        gsap.set(c, { opacity: 0, position: 'fixed', top: 0, left: 0, width: '100%', zIndex: 1 });
-
-        var imgReady = _nextHeroImageReady || Promise.resolve();
-        var done = this.async();
-        imgReady.then(function () {
-          gsap.to(c, {
-            opacity: 1, duration: 0.6, ease: 'power2.inOut',
-            onComplete: done
-          });
+        return Promise.all([_stylesReady, waitForHeroImage(c, 3000)]).then(function () {
+          if (target && target.hash && !c.querySelector('[id="' + target.hash + '"]')) target = null;
+          initPage(ns, c, true, target);
         });
       },
 
-      after: function (data) {
-        window.scrollTo(0, 0);
-        gsap.set(data.next.container, { clearProps: 'position,top,left,width,zIndex' });
-
-        /* Replace the original page style with the newly injected one */
-        var oldStyle = document.querySelector('head > style:not([data-barba-style])');
-        var nextStyle = document.querySelector('head > style[data-barba-style="next"]');
-        if (oldStyle && nextStyle) {
-          oldStyle.remove();
-          nextStyle.removeAttribute('data-barba-style');
-        }
-
-        /* Remove Barba-injected stylesheets the new page doesn't need */
-        var rawHtml = data.next.html || '';
-        if (rawHtml) {
-          var parser = new DOMParser();
-          var newDoc = parser.parseFromString(rawHtml, 'text/html');
-          var needed = new Set();
-          newDoc.querySelectorAll('link[rel="stylesheet"]').forEach(function (l) {
-            var h = l.getAttribute('href');
-            if (h) needed.add(h);
-          });
-          document.querySelectorAll('link[data-barba-css="injected"]').forEach(function (el) {
-            if (!needed.has(el.getAttribute('href'))) el.remove();
-          });
-        }
-
-        /* Clear hero layout overrides now that correct styles are active */
-        var heroEl = data.next.container.querySelector('.hero');
-        var heroImgEl = data.next.container.querySelector('.hero-bg img');
-        if (heroEl) { heroEl.style.padding = ''; heroEl.style.height = ''; }
-        if (heroImgEl) heroImgEl.style.objectPosition = '';
-
-        var rawTitle = '';
-        if (data.next.html) {
-          var m = data.next.html.match(/<title[^>]*>([^<]+)<\/title>/i);
-          if (m) rawTitle = m[1];
-        }
-        document.title = rawTitle || PAGE_TITLES[data.next.namespace] || document.title;
-        initPage(data.next.namespace, data.next.container, true);
+      after: function () {
+        root.classList.remove('is-loading');
       }
     }]
   });
+
+  /* Start fetching a page as soon as a link to it is hovered / touched,
+     so the gap between the old page leaving and the new one entering is short. */
+  var _prefetched = {};
+  function prefetchFrom(e) {
+    var a = e.target && e.target.closest && e.target.closest('a[href]');
+    if (!a || a.target === '_blank' || a.origin !== location.origin) return;
+    if (a.pathname === location.pathname || _prefetched[a.pathname]) return;
+    _prefetched[a.pathname] = true;
+    try { barba.prefetch(a.href.split('#')[0]); } catch (err) {}
+  }
+  document.addEventListener('mouseover', prefetchFrom, { passive: true });
+  document.addEventListener('touchstart', prefetchFrom, { passive: true });
 
   initMobileMenu();
 

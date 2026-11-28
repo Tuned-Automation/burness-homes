@@ -284,8 +284,9 @@ For each new project page, update these items in `<head>`:
 ```html
 <title>PROJECT NAME | Burness Homes</title>
 <meta name="description" content="UNIQUE DESCRIPTION FOR SEO">
-<link rel="stylesheet" href="css/global.css">
-<link rel="stylesheet" href="css/project.css">
+<script>/* Hide the page until its entrance is ready (see css/global.css) */(function(d){if(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches)return;d.classList.add('anim');setTimeout(function(){if(!window.__bhReady)d.classList.remove('anim')},4000)})(document.documentElement)</script>
+<link rel="stylesheet" href="css/global.css?v=2">
+<link rel="stylesheet" href="css/project.css?v=2">
 <link rel="preload" as="image" href="HERO_IMAGE_PATH">
 <style>
   /* Page-specific styles (all shared styles now in css/global.css + css/project.css) */
@@ -297,6 +298,8 @@ The `<style>` tag must be present (Barba.js swaps inline styles during transitio
 ---
 
 ## Integration with transitions.js
+
+> **Required in every page `<head>`:** the one-line `anim` script shown above, placed before the stylesheets. It hides the page until `transitions.js` has built the entrance, so nothing flashes on load. Copy it exactly from an existing page. Load the script as `js/transitions.js?v=2`, and keep the `?v=` number identical across all pages — bump it everywhere when `transitions.js` or the CSS changes so visitors don't get a stale cached copy.
 
 The project page uses `data-barba-namespace="project"`. The shared `js/transitions.js` already handles this namespace with:
 
