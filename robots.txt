@@ -1,0 +1,8 @@
+User-agent: *
+Disallow: /test-
+Disallow: /template.html
+Disallow: /kanban.html
+Disallow: /tuned.html
+Disallow: /docs/
+
+Sitemap: https://www.burnesshomes.co.nz/sitemap.xml
